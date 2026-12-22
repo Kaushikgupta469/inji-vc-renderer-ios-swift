@@ -1,4 +1,6 @@
+import AEXML
 import Foundation
+import ImageIO
 
 enum JsonPointerError: Error {
     case invalidPointer
@@ -13,13 +15,16 @@ final class JsonPointerResolver {
         pattern: #"\{\{(/[^}]*)\}\}|\{\{\}\}"#
     )
     private static let imageTagRegex = try! NSRegularExpression(
-        pattern: #"<(?:[\w.-]+:)?image\b[^>]*>"#,
+        pattern: #"<(?:[\w.-]+:)?image\b[^"'<>]*(?:(?:"[^"]*"|'[^']*')[^"'<>]*)*>"#,
         options: [.caseInsensitive]
     )
-    private static let hrefAttributeRegex = try! NSRegularExpression(
-        pattern: #"(?<![\w.:-])((?:[\w.-]+:)?)href\s*=\s*(["'])(.*?)\2"#,
-        options: [.caseInsensitive, .dotMatchesLineSeparators]
+    private static let attributeRegex = try! NSRegularExpression(
+        pattern: #"(?<![^\s"'<>/=])([^\s"'<>/=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')"#
     )
+    private static let xmlReferenceRegex = try! NSRegularExpression(
+        pattern: "&(#x[0-9A-Fa-f]+|#[0-9]+|[a-z]+);"
+    )
+    private static let xmlEntities: [String: Unicode.Scalar] = ["amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'"]
     private static let malformedPercentEscapeRegex = try! NSRegularExpression(
         pattern: "%(?![0-9A-Fa-f]{2})"
     )
@@ -235,26 +240,60 @@ final class JsonPointerResolver {
 
     private static func replaceInvalidHrefs(imageTag: String) -> String {
         var result = imageTag
-        let hrefMatches = hrefAttributeRegex.matches(
+        let attributeMatches = attributeRegex.matches(
             in: imageTag,
             range: NSRange(imageTag.startIndex..<imageTag.endIndex, in: imageTag)
         ).reversed()
 
-        for hrefMatch in hrefMatches {
-            guard let hrefRange = Range(hrefMatch.range, in: result),
-                  let prefixRange = Range(hrefMatch.range(at: 1), in: imageTag),
-                  let quoteRange = Range(hrefMatch.range(at: 2), in: imageTag),
-                  let valueRange = Range(hrefMatch.range(at: 3), in: imageTag),
-                  !isRenderableImageHref(String(imageTag[valueRange])) else {
+        for attributeMatch in attributeMatches {
+            guard let nameRange = Range(attributeMatch.range(at: 1), in: result),
+                  let valueRange = Range(attributeMatch.range(at: 2), in: result) ?? Range(attributeMatch.range(at: 3), in: result),
+                  result[nameRange].split(separator: ":").last?.lowercased() == "href",
+                  !isRenderableImageHref(decodeXmlReferences(String(result[valueRange]))) else {
                 continue
             }
-            let quote = imageTag[quoteRange]
-            result.replaceSubrange(hrefRange, with: "\(imageTag[prefixRange])href=\(quote)\(NoImagePlaceholder.dataUri)\(quote)")
+            result.replaceSubrange(valueRange, with: NoImagePlaceholder.dataUri)
         }
         return result
     }
 
+    private static func decodeXmlReferences(_ value: String) -> String {
+        var result = value
+        let matches = xmlReferenceRegex.matches(
+            in: value,
+            range: NSRange(value.startIndex..<value.endIndex, in: value)
+        ).reversed()
+
+        for match in matches {
+            guard let range = Range(match.range, in: result),
+                  let referenceRange = Range(match.range(at: 1), in: result),
+                  let scalar = xmlScalar(String(result[referenceRange])) else {
+                continue
+            }
+            result.replaceSubrange(range, with: String(Character(scalar)))
+        }
+        return result
+    }
+
+    private static func isXmlCharacter(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x9, 0xA, 0xD, 0x20...0xD7FF, 0xE000...0xFFFD, 0x10000...0x10FFFF: return true
+        default: return false
+        }
+    }
+
+    private static func xmlScalar(_ reference: String) -> Unicode.Scalar? {
+        if reference.hasPrefix("#x") {
+            return UInt32(reference.dropFirst(2), radix: 16).flatMap(Unicode.Scalar.init) ?? "\0"
+        }
+        if reference.hasPrefix("#") {
+            return UInt32(reference.dropFirst()).flatMap(Unicode.Scalar.init) ?? "\0"
+        }
+        return xmlEntities[reference]
+    }
+
     private static func isRenderableImageHref(_ href: String) -> Bool {
+        guard href.unicodeScalars.allSatisfy(isXmlCharacter) else { return false }
         let value = href.trimmingCharacters(in: .whitespacesAndNewlines)
         if httpUrlRegex.firstMatch(in: value, range: NSRange(value.startIndex..<value.endIndex, in: value)) != nil {
             return true
@@ -272,12 +311,18 @@ final class JsonPointerResolver {
         guard let mediaType = metadata.first, mediaType.hasPrefix("image/") else { return false }
 
         let payload = String(content[content.index(after: commaIndex)...]).filter { !$0.isWhitespace }
-        let bytes = metadata.dropFirst().contains("base64") ? decodeBase64(payload) : decodePercentEncoded(payload)
+        let decodedPayload = decodePercentEncoded(payload)
+        let bytes = metadata.dropFirst().contains("base64")
+            ? decodedPayload.flatMap { decodeBase64(String(decoding: $0, as: UTF8.self)) }
+            : decodedPayload
         return bytes.map { isImageContent($0, mediaType: mediaType) } ?? false
     }
 
     private static func decodeBase64(_ value: String) -> Data? {
-        return isBase64(value) ? Data(base64Encoded: value) : nil
+        let content = value.filter { !$0.isWhitespace }
+        guard isBase64(content) else { return nil }
+        let missingPadding = (4 - content.count % 4) % 4
+        return Data(base64Encoded: content + String(repeating: "=", count: missingPadding))
     }
 
     private static func decodePercentEncoded(_ value: String) -> Data? {
@@ -300,9 +345,22 @@ final class JsonPointerResolver {
 
     private static func isImageContent(_ bytes: Data, mediaType: String) -> Bool {
         if mediaType == "image/svg+xml" {
-            return String(decoding: bytes, as: UTF8.self).range(of: "<svg", options: .caseInsensitive) != nil
+            return isSvgDocument(bytes)
         }
-        return imageSignatures.contains { bytes.starts(with: $0) } || isWebP(bytes)
+        return (imageSignatures.contains { bytes.starts(with: $0) } || isWebP(bytes)) && isCompleteImage(bytes)
+    }
+
+    private static func isSvgDocument(_ bytes: Data) -> Bool {
+        guard let document = try? AEXMLDocument(xml: bytes) else { return false }
+        return document.root.name.split(separator: ":").last == "svg"
+    }
+
+    private static func isCompleteImage(_ bytes: Data) -> Bool {
+        // ImageIO reports a PNG with cut-off image data as complete
+        if bytes.starts(with: imageSignatures[0]) && bytes.range(of: Data("IEND".utf8)) == nil { return false }
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil) else { return false }
+        return CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
+            && CGImageSourceCreateImageAtIndex(source, 0, nil) != nil
     }
 
     private static func isWebP(_ bytes: Data) -> Bool {
@@ -317,10 +375,11 @@ final class JsonPointerResolver {
 
     private static func isBase64(_ value: String) -> Bool {
         let paddingCount = value.reversed().prefix(while: { $0 == "=" }).count
-        return !value.isEmpty
-            && value.count % 4 == 0
-            && paddingCount <= 2
-            && value.dropLast(paddingCount).allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "+" || $0 == "/") }
+        let content = value.dropLast(paddingCount)
+        return !content.isEmpty
+            && content.count % 4 != 1
+            && (paddingCount == 0 || (paddingCount <= 2 && value.count % 4 == 0))
+            && content.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "+" || $0 == "/") }
     }
 
     private static func hasPrefixIgnoringCase(_ value: String, _ prefix: String) -> Bool {
